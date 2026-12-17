@@ -64,6 +64,7 @@
     <Compile Include="Core\GamepadInput.cs" />
     <Compile Include="Core\PageInterfaces.cs" />
     <Compile Include="Core\PlayRequest.cs" />
+    <Compile Include="Core\QRCode.cs" />
     <Compile Include="Core\StremioApiClient.cs" />
     <Compile Include="Core\SubtitleTimingModifier.cs" />
     <Compile Include="Models\StremioAddon.cs" />

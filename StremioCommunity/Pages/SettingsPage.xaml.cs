@@ -106,6 +106,13 @@ namespace StremioCommunity.Pages
 
         private bool HandleBack()
         {
+            // B while the settings API-key editor is open cancels the edit (do not navigate) —
+            // the controller consumes the key and we stop here.
+            if (_settings != null && _settings.HandleBackKey())
+            {
+                return true;
+            }
+
             if (unchecked(Environment.TickCount - _lastBackTick) < 500)
             {
                 return true;
@@ -143,6 +150,16 @@ namespace StremioCommunity.Pages
             }
 
             var vk = (int)args.VirtualKey;
+
+            // While a text field has focus (the API-key editor), only pad A (0xC3) and
+            // B (0xC4) are intercepted; everything else goes to the focused TextBox.
+            if (_settings?.IsEditing == true)
+            {
+                if (vk == 0xC3) { OnPadButton(PadButton.A); args.Handled = true; return; }
+                if (vk == 0xC4) { HandleBack(); args.Handled = true; return; }
+                return;
+            }
+
             if (vk >= 0xC0 && vk <= 0xDF)
             {
                 switch (args.VirtualKey)

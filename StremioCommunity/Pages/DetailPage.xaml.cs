@@ -74,6 +74,11 @@ namespace StremioCommunity.Pages
 
         protected override void OnNavigatedTo(NavigationEventArgs e)
         {
+            // CoreWindow.KeyDown intercepts EVERY key (including D-pad) before the XAML
+            // focus-navigation system consumes it. AcceleratorKeyActivated never receives
+            // D-pad reliably, so this is the primary input path.
+            Window.Current.CoreWindow.KeyDown += OnCoreKeyDown;
+
             Window.Current.CoreWindow.Dispatcher.AcceleratorKeyActivated += OnAcceleratorKeyActivated;
             SystemNavigationManager.GetForCurrentView().BackRequested += OnBackRequested;
             _gamepad.Pressed += OnPadButton;
@@ -85,7 +90,13 @@ namespace StremioCommunity.Pages
                 _loaded = true;
                 _settings = new SettingsPanelController(SettingsItems, msg => Log("info", msg));
 
-                var args = _navArgs ?? new Args { Type = "movie", Id = string.Empty };
+                // Frame.Navigate passes args via e.Parameter (not the constructor), so
+                // prefer that. Fall back to _navArgs for direct instantiation.
+                var args = e.Parameter as Args;
+                if (args == null)
+                {
+                    args = _navArgs ?? new Args { Type = "movie", Id = string.Empty };
+                }
                 var type = args.Type ?? "movie";
                 var id = args.Id ?? string.Empty;
                 _profile = args.Profile;
@@ -97,10 +108,86 @@ namespace StremioCommunity.Pages
 
         protected override void OnNavigatedFrom(NavigationEventArgs e)
         {
+            Window.Current.CoreWindow.KeyDown -= OnCoreKeyDown;
             Window.Current.CoreWindow.Dispatcher.AcceleratorKeyActivated -= OnAcceleratorKeyActivated;
             SystemNavigationManager.GetForCurrentView().BackRequested -= OnBackRequested;
             _gamepad.Stop();
             base.OnNavigatedFrom(e);
+        }
+
+        // ---- Primary input: CoreWindow.KeyDown (every key incl. D-pad, before focus-nav) -----
+        // VK map (Xbox, from session.log): D-pad 0xCB-0xCE, A/B/X/Y = 0xC3-0xC6, LB=0x10.
+        // Only pad-only ranges are intercepted — 0x2F, 0x30-0x32 and 0x42 are PRINTABLE
+        // characters (minus, digits 0-2, letter B) and must reach the focused TextBox.
+        private void OnCoreKeyDown(CoreWindow sender, KeyEventArgs e)
+        {
+            var vk = (int)e.VirtualKey;
+
+            // While a text field has focus, only pad A (0xC3) and B (0xC4) are intercepted.
+            if (FocusManager.GetFocusedElement() is TextBox)
+            {
+                if (vk == 0xC3) { OnPadButton(PadButton.A); e.Handled = true; return; }
+                if (vk == 0xC4) { HandleBack(); e.Handled = true; return; }
+                return;
+            }
+
+            if ((vk >= 0xCB && vk <= 0xCE) || (vk >= 0x25 && vk <= 0x28))
+            {
+                switch (vk)
+                {
+                    case 0xCB: case 0x26: OnPadButton(PadButton.Up); break;
+                    case 0xCC: case 0x28: OnPadButton(PadButton.Down); break;
+                    case 0xCD: case 0x25: OnPadButton(PadButton.Left); break;
+                    case 0xCE: case 0x27: OnPadButton(PadButton.Right); break;
+                    default: break;
+                }
+                e.Handled = true;
+                return;
+            }
+
+            if (vk >= 0xC3 && vk <= 0xC6)
+            {
+                switch (vk)
+                {
+                    case 0xC3: OnPadButton(PadButton.A); break;
+                    case 0xC4: HandleBack(); break;
+                    case 0xC5: OnPadButton(PadButton.X); break;
+                    case 0xC6: OnPadButton(PadButton.Y); break;
+                }
+                e.Handled = true;
+                return;
+            }
+
+            switch (vk)
+            {
+                case 0xC8: ScrollList(1); e.Handled = true; return;   // R stick → scroll down
+                case 0xD7: ScrollList(-1); e.Handled = true; return;  // R stick → scroll up
+                case 0xD8: ScrollList(1); e.Handled = true; return;   // R stick → scroll down
+                case 0xCF: OnPadButton(PadButton.Menu); e.Handled = true; return;
+                case 0xD0: OnPadButton(PadButton.Share); e.Handled = true; return;
+            }
+        }
+
+        /// <summary>Scrolls the stream list by one step (right stick up/down).</summary>
+        private void ScrollList(int direction)
+        {
+            if (ListScroll == null || ListScroll.ScrollableHeight <= 0 || ListScroll.ViewportHeight <= 0)
+            {
+                return;
+            }
+
+            try
+            {
+                var step = Math.Max(60, ListScroll.ViewportHeight * 0.25) * direction;
+                var target = Math.Max(0, Math.Min(
+                    ListScroll.VerticalOffset + step,
+                    ListScroll.ScrollableHeight));
+                ListScroll.ChangeView(null, target, null);
+            }
+            catch (Exception ex)
+            {
+                Log("warn", "ScrollList falló: " + ex.Message);
+            }
         }
 
         // ---- Data ------------------------------------------------------------------------------
@@ -176,23 +263,39 @@ namespace StremioCommunity.Pages
             foreach (var row in streams)
             {
                 var stream = row.Stream;
-                if (string.IsNullOrEmpty(stream.Url))
+
+                // Direct HTTP streams → native player.
+                if (!string.IsNullOrEmpty(stream.Url))
                 {
-                    continue; // torrent-only streams are not playable by the native player
+                    var text = FormatStream(stream) + "  —  " + row.Name;
+                    var localId = id;
+                    _rows.Add(BuildRow(text, () =>
+                    {
+                        PlayNow(type, localId, stream);
+                    }));
+                    continue;
                 }
 
-                var text = FormatStream(stream) + "  —  " + row.Name;
-                var localId = id;
-                _rows.Add(BuildRow(text, () =>
+                // External service links (WatchHub: Netflix/HBO/Amazon) → open in the browser.
+                if (!string.IsNullOrEmpty(stream.ExternalUrl))
                 {
-                    Log("info", "Play " + stream.Name + " " + (stream.Description ?? string.Empty));
-                    _ = PlayAsync(type, localId, stream);
-                }));
+                    var label = stream.Name + (string.IsNullOrEmpty(stream.Description) ? string.Empty : "  |  " + stream.Description.Replace('\n', ' ').Trim())
+                        + "  —  " + row.Name + "  (abre en el navegador)";
+                    var external = stream.ExternalUrl;
+                    _rows.Add(BuildRow(label, () =>
+                    {
+                        Log("info", "Open external " + external);
+                        _ = Windows.System.Launcher.LaunchUriAsync(new Uri(external));
+                    }));
+                    continue;
+                }
+
+                // Everything else (infoHash/streams that can't be handled) is skipped.
             }
 
             if (_rows.Count == 0)
             {
-                _rows.Add(BuildRow("No playable streams found"));
+                _rows.Add(BuildRow("Sin streams disponibles (los torrent requieren un streaming server)"));
             }
 
             _rowIndex = 0;
@@ -267,10 +370,17 @@ namespace StremioCommunity.Pages
             PosterImage.Source = null;
         }
 
-        private static string FormatRuntime(long seconds)
+        // Cinemeta reports runtime in minutes (e.g. "142 min").
+        private static string FormatRuntime(long minutes)
         {
-            var ts = TimeSpan.FromSeconds(seconds);
-            return (ts.TotalHours >= 1 ? ((int)ts.TotalHours) + "h " : string.Empty) + ts.Minutes + "m";
+            if (minutes <= 0)
+            {
+                return string.Empty;
+            }
+
+            var hours = minutes / 60;
+            var rest = minutes % 60;
+            return (hours > 0 ? hours + "h " : string.Empty) + rest + "m";
         }
 
         private void BuildEpisodes(StremioMeta meta)
@@ -305,6 +415,9 @@ namespace StremioCommunity.Pages
 
         private ListRow BuildRow(string text, Action activate = null)
         {
+            // NO usar TextTrimming: en UWP, un TextBlock con TextTrimming dentro de un
+            // ScrollViewer colapsa su ancho deseado a 0 (las filas de streams desaparecen).
+            // El ancho viene de la columna del Grid, así que el texto simplemente se corta.
             var block = new TextBlock
             {
                 Text = text,
@@ -312,7 +425,8 @@ namespace StremioCommunity.Pages
                 Foreground = new SolidColorBrush(Colors.White),
                 Margin = new Thickness(0, 8, 0, 8),
                 Padding = new Thickness(8, 4, 8, 4),
-                TextTrimming = TextTrimming.CharacterEllipsis,
+                // Wrap contra el ancho real de la columna (sin trimming: ver BuildRow).
+                TextWrapping = TextWrapping.Wrap,
             };
             ListItems.Children.Add(block);
             return new ListRow { Block = block, Activate = activate };
@@ -320,50 +434,99 @@ namespace StremioCommunity.Pages
 
         private void RenderRows()
         {
-            for (var i = 0; i < _rows.Count; i++)
+            try
             {
-                var selected = i == _rowIndex;
-                _rows[i].Block.FontWeight = selected ? FontWeights.Bold : FontWeights.Normal;
-                _rows[i].Block.Foreground = selected
-                    ? new SolidColorBrush(Color.FromArgb(255, 0xFF, 0xD5, 0x4F))
-                    : new SolidColorBrush(Colors.White);
+                for (var i = 0; i < _rows.Count; i++)
+                {
+                    var selected = i == _rowIndex;
+                    _rows[i].Block.FontWeight = selected ? FontWeights.Bold : FontWeights.Normal;
+                    _rows[i].Block.Foreground = selected
+                        ? new SolidColorBrush(Color.FromArgb(255, 0xFF, 0xD5, 0x4F))
+                        : new SolidColorBrush(Colors.White);
+                }
+            }
+            catch (Exception rex)
+            {
+                Log("error", "RenderRows pintado falló: " + rex.GetType().Name + " " + rex.Message);
+                return;
             }
 
-            if (_rows.Count > 0)
+            Log("info", "RenderRows: " + _rows.Count + " filas, selección " + _rowIndex);
+
+            // Siempre por el dispatcher: llamar ChangeView en medio de un layout pass
+            // (RenderRows corre durante el layout al cargar la página) lanza excepción en
+            // UWP y la app se cae. Deferred además garantiza que las filas ya estén medidas.
+            _ = Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Normal, () =>
             {
-                var target = _rowIndex * 44.0;
-                var min = ListScroll.VerticalOffset;
-                var max = min + ListScroll.ViewportHeight;
-                if (target < min || target > max - 44)
+                try
                 {
-                    ListScroll.ScrollToVerticalOffset(Math.Max(0, target));
+                    ScrollSelectionIntoView();
+                }
+                catch (Exception ex)
+                {
+                    Log("warn", "Scroll del listado falló (ignorado): " + ex.Message);
+                }
+            });
+        }
+
+        /// <summary>Scrolls the highlighted row into view (centered when it needs it).</summary>
+        private void ScrollSelectionIntoView()
+        {
+            if (_rows.Count == 0 || ListScroll == null)
+            {
+                return;
+            }
+
+            if (ListScroll.ViewportHeight <= 0 || ListScroll.ScrollableHeight < 0)
+            {
+                return;
+            }
+
+            // Accumulate the real (measured) height of each row above the selection so the
+            // auto-scroll lands on the right row even when heights vary (titles, wrap, etc.).
+            var top = 0.0;
+            var rowH = 44.0;
+            for (var i = 0; i < _rowIndex && i < _rows.Count; i++)
+            {
+                var h = _rows[i].Block.ActualHeight;
+                top += h > 0 ? h : rowH;
+            }
+            if (_rowIndex < _rows.Count)
+            {
+                rowH = _rows[_rowIndex].Block.ActualHeight > 0 ? _rows[_rowIndex].Block.ActualHeight : rowH;
+            }
+
+            var min = ListScroll.VerticalOffset;
+            var max = min + ListScroll.ViewportHeight;
+            if (top < min || top + rowH > max)
+            {
+                // Scroll the selected row into the middle band of the viewport.
+                var target = top - (max - min - rowH) * 0.5;
+                try
+                {
+                    ListScroll.ChangeView(null, Math.Max(0, target), null);
+                    Log("info", "Scroll listado -> " + target.ToString("0"));
+                }
+                catch (Exception svex)
+                {
+                    Log("warn", "ChangeView rechazado: " + svex.Message);
                 }
             }
         }
 
-        private async Task PlayAsync(string type, string id, StremioStream stream)
+        private void PlayNow(string type, string id, StremioStream stream)
         {
-            StremioApiClient.SubtitleResult result;
-            try
-            {
-                result = await _api.CollectSubtitlesAsync(_profile, stream, type, id);
-            }
-            catch (Exception ex)
-            {
-                Log("warn", "Subtitle collection failed: " + ex.Message);
-                result = new StremioApiClient.SubtitleResult { Subtitles = stream.Subtitles };
-            }
-
+            // Navigate immediately — subtitle collection happens in the PlayerPage
+            // (previously it blocked the UI here with multiple HTTP round-trips).
             var selection = new PlaybackSelection
             {
                 Stream = stream,
-                Subtitles = result.Subtitles,
+                Subtitles = stream.Subtitles,
                 PreferredSubLang = _profile?.SubtitlesLanguage ?? string.Empty,
                 PreferredAudioLang = _profile?.DefaultAudioLanguage ?? string.Empty,
             };
 
-            Log("info", string.Format("Subtitles: {0} (preferred sub \"{1}\", audio \"{2}\")",
-                result.Subtitles.Count, selection.PreferredSubLang, selection.PreferredAudioLang));
+            Log("info", "Play " + stream.Name + " " + (stream.Description ?? string.Empty));
             Frame.Navigate(typeof(PlayerPage), new PlayerPage.Args { Selection = selection });
         }
 
@@ -475,6 +638,13 @@ namespace StremioCommunity.Pages
 
         private bool HandleBack()
         {
+            // B while the settings API-key editor is open cancels the edit (do not close the
+            // panel) — the controller consumes the key and we stop here.
+            if (_settings != null && _settings.HandleBackKey())
+            {
+                return true;
+            }
+
             if (unchecked(Environment.TickCount - _lastBackTick) < 500)
             {
                 return true;
@@ -518,6 +688,16 @@ namespace StremioCommunity.Pages
             }
 
             var vk = (int)args.VirtualKey;
+
+            // While a text field has focus, only pad A (0xC3, commit) and B (0xC4, cancel)
+            // are intercepted; everything else goes to the focused TextBox.
+            if (FocusManager.GetFocusedElement() is TextBox)
+            {
+                if (vk == 0xC3) { OnPadButton(PadButton.A); args.Handled = true; return; }
+                if (vk == 0xC4) { HandleBack(); args.Handled = true; return; }
+                return;
+            }
+
             if (vk >= 0xC0 && vk <= 0xDF)
             {
                 switch (args.VirtualKey)
@@ -530,6 +710,9 @@ namespace StremioCommunity.Pages
                     case (VirtualKey)0xCC: OnPadButton(PadButton.Down); break;
                     case (VirtualKey)0xCD: OnPadButton(PadButton.Left); break;
                     case (VirtualKey)0xCE: OnPadButton(PadButton.Right); break;
+                    case (VirtualKey)0xC8: ScrollList(1); break;
+                    case (VirtualKey)0xD7: ScrollList(-1); break;
+                    case (VirtualKey)0xD8: ScrollList(1); break;
                     case (VirtualKey)0xCF: OnPadButton(PadButton.Menu); break;
                     case (VirtualKey)0xD0: OnPadButton(PadButton.Share); break;
                     default: break;

@@ -77,14 +77,14 @@ namespace StremioCommunity.Models
                 meta.VideoCount = ReadLongOrNull(videoCount);
             }
 
-            if (json.TryGetValue("imdbRating", out var imdb) && imdb.ValueType == JsonValueType.Number)
+            if (json.TryGetValue("imdbRating", out var imdb))
             {
-                meta.ImdbRating = ReadDoubleOrNull(imdb);
+                meta.ImdbRating = ReadDoubleTolerant(imdb);
             }
 
-            if (json.TryGetValue("runtime", out var runtime) && runtime.ValueType == JsonValueType.Number)
+            if (json.TryGetValue("runtime", out var runtime))
             {
-                meta.Runtime = ReadLongOrNull(runtime);
+                meta.Runtime = ReadLongTolerant(runtime);
             }
 
             meta.Genres = ReadStringList(json, "genres");
@@ -149,6 +149,66 @@ namespace StremioCommunity.Models
             return double.TryParse(value.ToString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var result)
                 ? result
                 : (double?)null;
+        }
+
+        /// <summary>
+        /// v3 addons send numeric-looking fields as strings in some responses (e.g. imdbRating "8.7").
+        /// Accepts both a JSON number and a string that parses as a double.
+        /// </summary>
+        private static double? ReadDoubleTolerant(IJsonValue value)
+        {
+            if (value == null)
+            {
+                return null;
+            }
+
+            if (value.ValueType == JsonValueType.Number || value.ValueType == JsonValueType.String)
+            {
+                return double.TryParse(value.ToString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var result)
+                    ? result
+                    : (double?)null;
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// v3 sends runtime as a string such as "175 min". Accepts a plain number or extracts the
+        /// leading integer from the string (the duration in minutes).
+        /// </summary>
+        private static long? ReadLongTolerant(IJsonValue value)
+        {
+            if (value == null)
+            {
+                return null;
+            }
+
+            if (value.ValueType == JsonValueType.Number)
+            {
+                return ReadLongOrNull(value);
+            }
+
+            if (value.ValueType == JsonValueType.String)
+            {
+                var digits = string.Empty;
+                foreach (var c in value.GetString())
+                {
+                    if (char.IsDigit(c))
+                    {
+                        digits += c;
+                    }
+                    else if (digits.Length > 0)
+                    {
+                        break;
+                    }
+                }
+
+                return long.TryParse(digits, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var result)
+                    ? result
+                    : (long?)null;
+            }
+
+            return null;
         }
 
         private static IReadOnlyList<string> ReadStringList(JsonObject json, string name)

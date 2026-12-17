@@ -216,6 +216,64 @@ namespace StremioCommunity.Core
             set => WriteInt("Lang_Subtitle", Math.Max(0, Math.Min(value, LanguageCodes.Length - 1)));
         }
 
+        // ---- Debrid (Torrentio addon) — turns torrent streams into direct HTTP URLs the
+        // native player can stream. The token is stored only on-device (LocalSettings). ----
+
+        /// <summary>Torrentio provider keys (used as the URL segment name).</summary>
+        public static readonly string[] DebridProviders =
+        {
+            "torbox", "realdebrid", "alldebrid", "premiumize", "offcloud", "debridlink", "easydebrid", "highway",
+        };
+
+        /// <summary>Human-readable labels for the settings panel.</summary>
+        public static readonly string[] DebridProviderLabels =
+        {
+            "TorBox", "Real-Debrid", "AllDebrid", "Premiumize", "Offcloud", "DebridLink", "EasyDebrid", "HighWay",
+        };
+
+        /// <summary>Selected debrid provider (index into <see cref="DebridProviders"/>). Default: TorBox.</summary>
+        public static int DebridProviderIndex
+        {
+            get => ReadInt("Debrid_ProviderIndex", 0);
+            set => WriteInt("Debrid_ProviderIndex", Math.Max(0, Math.Min(value, DebridProviders.Length - 1)));
+        }
+
+        /// <summary>The debrid API key / token (empty = debrid disabled).</summary>
+        public static string DebridApiKey
+        {
+            get => ReadString("Debrid_ApiKey", string.Empty);
+            set => WriteString("Debrid_ApiKey", value ?? string.Empty);
+        }
+
+        /// <summary>True when a debrid token is present (Torrentio will then return direct URLs).</summary>
+        public static bool DebridConfigured => !string.IsNullOrWhiteSpace(DebridApiKey);
+
+        /// <summary>qualityfilter values (empty = no filter; Torrentio sorts by quality).</summary>
+        public static readonly string[] DebridQualityValues =
+        {
+            "", "4k,1080p,720p", "1080p,720p", "720p", "brremux",
+        };
+
+        /// <summary>Labels for the quality cycle row.</summary>
+        public static readonly string[] DebridQualityLabels =
+        {
+            "Auto", "1080p / 4K", "1080p max", "720p max", "REMUX only",
+        };
+
+        /// <summary>Index into <see cref="DebridQualityValues"/> (0 = auto).</summary>
+        public static int DebridQualityIndex
+        {
+            get => ReadInt("Debrid_QualityIndex", 0);
+            set => WriteInt("Debrid_QualityIndex", Math.Max(0, Math.Min(value, DebridQualityValues.Length - 1)));
+        }
+
+        /// <summary>Request TorBox/Real-Debrid auto-buffering (faster start for large files). Default: on.</summary>
+        public static bool DebridAutoBuffering
+        {
+            get => ReadBool("Debrid_AutoBuffering", true);
+            set => WriteBool("Debrid_AutoBuffering", value);
+        }
+
         // ---- Debrid read-ahead buffer size (MB). 0 = automatic (memory-derived). ----
         private static readonly int[] BufferMbSteps = { 0, 128, 256, 512, 768, 1024, 1536 };
 
@@ -298,6 +356,30 @@ namespace StremioCommunity.Core
         }
 
         private static void WriteInt(string key, int value)
+        {
+            try
+            {
+                ApplicationData.Current.LocalSettings.Values[key] = value;
+            }
+            catch (System.Exception)
+            {
+            }
+        }
+
+        private static string ReadString(string key, string fallback)
+        {
+            try
+            {
+                var values = ApplicationData.Current.LocalSettings.Values;
+                return values.TryGetValue(key, out var v) && v is string s ? s : fallback;
+            }
+            catch (System.Exception)
+            {
+                return fallback;
+            }
+        }
+
+        private static void WriteString(string key, string value)
         {
             try
             {

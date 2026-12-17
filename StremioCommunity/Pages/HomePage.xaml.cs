@@ -29,6 +29,7 @@ namespace StremioCommunity.Pages
     {
         private const int PageSize = 8; // tiles per loaded page (2 rows of 4)
         private const int PerRow = 4; // tiles across at 270px on a 1080p screen
+        private const double TileHeight = 445; // uniform tile height (poster 350 + title + rating + margins)
         private const string PlaceholderText = "Search movies and series (A to type, B to search)";
 
         private readonly GamepadInput _gamepad = new GamepadInput();
@@ -66,6 +67,8 @@ namespace StremioCommunity.Pages
         private int _lastBackTick = Environment.TickCount - 1000;
         private bool _searching; // a search result is currently displayed
         private bool _searchBoxFocused; // UWP TextBox has no IsFocused property; tracked via events
+        private bool _loadFailed; // last load attempt produced no data — show the error banner
+        private string _lastError; // user-facing hint (DNS, timeout, etc.)
 
         public HomePage()
         {
@@ -75,7 +78,8 @@ namespace StremioCommunity.Pages
             SearchBox.LostFocus += (s, a) =>
             {
                 _searchBoxFocused = false;
-                if (string.IsNullOrWhiteSpace(SearchBox.Text))
+                // If the user dismissed without typing, restore the placeholder.
+                if (string.IsNullOrWhiteSpace(SearchBox.Text) || SearchBox.Text == PlaceholderText)
                 {
                     SearchBox.Text = PlaceholderText;
                 }
@@ -86,6 +90,13 @@ namespace StremioCommunity.Pages
 
         protected override void OnNavigatedTo(NavigationEventArgs e)
         {
+            // CoreWindow.KeyDown is the PRIMARY input path: it fires for EVERY key
+            // (including D-pad/arrow keys 0x25-0x28) BEFORE the XAML focus-navigation
+            // system consumes them. Dispatcher.AcceleratorKeyActivated does NOT receive
+            // arrow keys (they are reserved for keyboard navigation), which is why D-pad
+            // never worked while face buttons (A/Y) did.
+            Window.Current.CoreWindow.KeyDown += OnCoreKeyDown;
+
             Window.Current.CoreWindow.Dispatcher.AcceleratorKeyActivated += OnAcceleratorKeyActivated;
             SystemNavigationManager.GetForCurrentView().BackRequested += OnBackRequested;
             _gamepad.Pressed += OnPadButton;
@@ -97,16 +108,127 @@ namespace StremioCommunity.Pages
                 _loaded = true;
                 _settings = new SettingsPanelController(SettingsItems, msg => Log("info", msg));
                 Log("info", DisplayModeManager.DescribeDisplay());
-                _ = LoadTabsAsync();
+                _ = LoadAllAsync();
             }
         }
 
         protected override void OnNavigatedFrom(NavigationEventArgs e)
         {
+            Window.Current.CoreWindow.KeyDown -= OnCoreKeyDown;
             Window.Current.CoreWindow.Dispatcher.AcceleratorKeyActivated -= OnAcceleratorKeyActivated;
             SystemNavigationManager.GetForCurrentView().BackRequested -= OnBackRequested;
             _gamepad.Stop();
             base.OnNavigatedFrom(e);
+        }
+
+        // ---- Primary input path: CoreWindow.KeyDown -------------------------------------------
+        // Fires for EVERY key before the XAML framework processes it. This is where D-pad
+        // (0xCB-0xCE) must be caught — AcceleratorKeyActivated never receives it reliably.
+        //
+        // VK map for this Xbox (from session.log): D-pad Up/Down/Left/Right = 0xCB-0xCE,
+        // A/B/X/Y = 0xC3-0xC6, LB = 0x10 (Tab), shoulders/sticks = 0xC7/0xC8/0xD5/0xD6/0xD7/0xD8.
+        //
+        // IMPORTANT: 0x2F (minus), 0x30-0x32 (digits 0-2) and 0x42 (letter B) are PRINTABLE
+        // KEYBOARD CHARACTERS — they must never be intercepted as pad buttons or text input
+        // (e.g. typing the debrid API key) breaks. Only the pad-only ranges are mapped.
+
+        private void OnCoreKeyDown(CoreWindow sender, KeyEventArgs e)
+        {
+            var vk = (int)e.VirtualKey;
+
+            // When a text field is active — the search box (focused TextBox) or the
+            // debrid API-key editor (_settings.IsEditing, which stays true even when the
+            // Xbox OnScreenKeyboard steals focus) — only pad A (0xC3) and B (0xC4) are
+            // intercepted; everything else (letters, digits, arrows) goes to the field.
+            if (_settings?.IsEditing == true || FocusManager.GetFocusedElement() is TextBox)
+            {
+                if (vk == 0xC3) { OnPadButton(PadButton.A); e.Handled = true; return; }
+                if (vk == 0xC4) { HandleBack(); e.Handled = true; return; }
+                return;
+            }
+
+            // D-pad: 0xCB-0xCE (Xbox pads) + 0x25-0x28 (arrow fallback).
+            // All four directions move the tile selection (4-way navigation).
+            if ((vk >= 0xCB && vk <= 0xCE) || (vk >= 0x25 && vk <= 0x28))
+            {
+                switch (vk)
+                {
+                    case 0xCB: case 0x26: OnPadButton(PadButton.Up); break;
+                    case 0xCC: case 0x28: OnPadButton(PadButton.Down); break;
+                    case 0xCD: case 0x25: OnPadButton(PadButton.Left); break;
+                    case 0xCE: case 0x27: OnPadButton(PadButton.Right); break;
+                    default: break;
+                }
+                e.Handled = true;
+                return;
+            }
+
+            // Face buttons (pad-only range).
+            if (vk >= 0xC3 && vk <= 0xC6)
+            {
+                switch (vk)
+                {
+                    case 0xC3: OnPadButton(PadButton.A); break;
+                    case 0xC4: HandleBack(); break;
+                    case 0xC5: OnPadButton(PadButton.X); break;
+                    case 0xC6: OnPadButton(PadButton.Y); break;
+                }
+                e.Handled = true;
+                return;
+            }
+
+            // Shoulders / sticks. From session.log: LB=0x10, R stick=0xC8/0xD7/0xD8.
+            // LB/RB (and the left shoulder) switch tabs; the RIGHT stick scrolls the grid.
+            switch (vk)
+            {
+                case 0x10: CycleTab(-1); e.Handled = true; return;   // LB → tab left
+                case 0x11: CycleTab(1); e.Handled = true; return;    // RB → tab right
+                case 0xC7: CycleTab(-1); e.Handled = true; return;   // left shoulder → tab left
+                case 0xD5: CycleTab(-1); e.Handled = true; return;
+                case 0xD6: CycleTab(1); e.Handled = true; return;    // right shoulder → tab right
+                case 0xC8: ScrollGrid(1); e.Handled = true; return;  // R stick → scroll down
+                case 0xD7: ScrollGrid(-1); e.Handled = true; return; // R stick → scroll up
+                case 0xD8: ScrollGrid(1); e.Handled = true; return;  // R stick → scroll down
+                case 0xCF: OnPadButton(PadButton.Menu); e.Handled = true; return;
+                case 0xD0: OnPadButton(PadButton.Share); e.Handled = true; return;
+            }
+
+            Log("debug", "ACCEL UNKNOWN VK=0x" + vk.ToString("X2"));
+        }
+
+        /// <summary>Scrolls the tile grid by one view step (dir = -1 up, +1 down).</summary>
+        private void ScrollGrid(int dir)
+        {
+            try
+            {
+                var offset = GridScroll.VerticalOffset + (dir * 300);
+                GridScroll.ChangeView(null, Math.Max(0, offset), null);
+            }
+            catch (Exception)
+            {
+            }
+        }
+
+        // Reloads profile + tabs from scratch (used for the first load and the A = retry).
+        private async Task LoadAllAsync()
+        {
+            _loadFailed = false;
+            _lastError = null;
+            _profile = null;
+            _tilesLoaded = 0;
+            _tiles.Clear();
+            TileWrap.Children.Clear();
+            _tileIndex = 0;
+            ErrorPanel.Visibility = Visibility.Collapsed;
+            await LoadTabsAsync();
+            if (_tiles.Count == 0)
+            {
+                _loadFailed = true;
+                _lastError = "Verifica la red de la Xbox (Ajustes → Red) y que no haya un cortafuegos bloqueando v3-cinemeta.strem.io.";
+                ErrorDetail.Text = _lastError;
+                ErrorPanel.Visibility = Visibility.Visible;
+                Log("warn", "Home: no data loaded — showing retry banner");
+            }
         }
 
         // ---- Data loading ---------------------------------------------------------------------
@@ -155,11 +277,12 @@ namespace StremioCommunity.Pages
                 _tabs.Add(new Tab { Title = "Top", Type = "series", CatalogId = "top" });
             }
 
-            // The search tab is first: the v1 core API has no search endpoint, so search
-            // opens the on-screen keyboard and filters the top catalogs client-side.
+            // The search tab is first (client-side filter over the top catalogs), but we land
+            // on the first real tab (index 1) so the home shows content on entry. Search is
+            // reached by pressing Left to cycle to it.
             _tabs.Insert(0, new Tab { Title = "Search", Type = "movie", CatalogId = "search", IsSearch = true });
 
-            _tabIndex = 0;
+            _tabIndex = 1; // skip the search tab on initial entry (it loads nothing)
             RenderTabs();
             await LoadTabPageAsync();
         }
@@ -305,7 +428,7 @@ namespace StremioCommunity.Pages
                 Margin = new Thickness(4, 4, 4, 4),
             });
 
-            return new Tile { Meta = meta, Border = new Border { Width = 270, Child = stack } };
+            return new Tile { Meta = meta, Border = new Border { Width = 270, Height = TileHeight, Child = stack } };
         }
 
         private static string FormatImdb(double? rating)
@@ -350,19 +473,12 @@ namespace StremioCommunity.Pages
 
             if (_tiles.Count > 0)
             {
-                var tile = _tiles[_tileIndex];
-                try
+                var row = _tileIndex / PerRow;
+                var rowHeight = TileHeight + 20; // tile height + vertical margin
+                var offset = row * rowHeight;
+                if (offset < GridScroll.VerticalOffset || offset > GridScroll.VerticalOffset + GridScroll.ViewportHeight - 40)
                 {
-                    var row = _tileIndex / PerRow;
-                    var rowHeight = tile.Border.DesiredSize.Height + 20; // height + vertical margins
-                    var offset = row * rowHeight;
-                    if (offset < GridScroll.VerticalOffset || offset > GridScroll.VerticalOffset + GridScroll.ViewportHeight - 40)
-                    {
-                        GridScroll.ScrollToVerticalOffset(Math.Max(0, offset - 40));
-                    }
-                }
-                catch (Exception)
-                {
+                    GridScroll.ScrollToVerticalOffset(Math.Max(0, offset - 40));
                 }
             }
         }
@@ -512,6 +628,15 @@ namespace StremioCommunity.Pages
 
         // ---- Debug log (View) ----------------------------------------------------------------------
 
+        // Logs accelerator key events for debugging which keys the pad actually sends.
+        private static int _accelLogCount;
+        private void LogAccelKeyDiagnostics(AcceleratorKeyEventArgs args)
+        {
+            if (++_accelLogCount > 500) return; // cap log
+            var vk = (int)args.VirtualKey;
+            Log("debug", string.Format("ACCEL VK=0x{0:X2} EventType={1}", vk, args.EventType));
+        }
+
         private void SetDebugVisible(bool visible)
         {
             DebugPanel.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
@@ -585,6 +710,17 @@ namespace StremioCommunity.Pages
                 return;
             }
 
+            // Retry when the home screen is empty (network failure).
+            if (_loadFailed)
+            {
+                if (button == PadButton.A)
+                {
+                    Log("info", "Retry requested from error banner");
+                    _ = LoadAllAsync();
+                }
+                return;
+            }
+
             if (_searchBoxFocused)
             {
                 if (button == PadButton.A)
@@ -604,10 +740,10 @@ namespace StremioCommunity.Pages
                     MoveTile(up: false);
                     break;
                 case PadButton.Left:
-                    CycleTab(-1);
+                    StepTile(-1);
                     break;
                 case PadButton.Right:
-                    CycleTab(1);
+                    StepTile(1);
                     break;
                 case PadButton.A:
                     ActivateSelected();
@@ -639,6 +775,18 @@ namespace StremioCommunity.Pages
             _tileIndex = up
                 ? (_tileIndex - PerRow + _tiles.Count) % _tiles.Count
                 : (_tileIndex + PerRow) % _tiles.Count;
+            RenderTiles();
+        }
+
+        /// <summary>Moves the tile selection horizontally by <paramref name="delta"/> (-1 or +1).</summary>
+        private void StepTile(int delta)
+        {
+            if (_tiles.Count == 0)
+            {
+                return;
+            }
+
+            _tileIndex = (_tileIndex + delta + _tiles.Count) % _tiles.Count;
             RenderTiles();
         }
 
@@ -686,6 +834,13 @@ namespace StremioCommunity.Pages
 
         private bool HandleBack()
         {
+            // B while the settings API-key editor is open cancels the edit (do not close the
+            // panel) — the controller consumes the key and we stop here.
+            if (_settings != null && _settings.HandleBackKey())
+            {
+                return true;
+            }
+
             if (unchecked(Environment.TickCount - _lastBackTick) < 500)
             {
                 return true;
@@ -747,12 +902,61 @@ namespace StremioCommunity.Pages
                 return;
             }
 
+            LogAccelKeyDiagnostics(args);
+
             if (args.KeyStatus.WasKeyDown)
             {
                 return; // auto-repeat noise
             }
 
             var vk = (int)args.VirtualKey;
+
+            // When the API-key editor is open (or the search box has focus), only pad
+            // A (0xC3) and B (0xC4) are intercepted; everything else (OSK letters,
+            // digits, arrows) goes through to the active text field.
+            if (_settings?.IsEditing == true || FocusManager.GetFocusedElement() is TextBox)
+            {
+                if (vk == 0xC3) { OnPadButton(PadButton.A); args.Handled = true; return; }
+                if (vk == 0xC4) { HandleBack(); args.Handled = true; return; }
+                return;
+            }
+
+            // D-pad / arrow keys: both the Xbox system (D-pad → arrow keys) and the 8BitDo
+            // remote report D-pad as 0x25-0x28. Handle them so navigation works regardless
+            // of which controller is connected.
+            if (vk >= 0x25 && vk <= 0x28)
+            {
+                switch (args.VirtualKey)
+                {
+                    case (VirtualKey)0x26: OnPadButton(PadButton.Up); break;
+                    case (VirtualKey)0x28: OnPadButton(PadButton.Down); break;
+                    case (VirtualKey)0x25: OnPadButton(PadButton.Left); break;
+                    case (VirtualKey)0x27: OnPadButton(PadButton.Right); break;
+                    default: break;
+                }
+
+                args.Handled = true;
+                return;
+            }
+
+            // Standard face-button VKs (A=0x30, X=0x31, B=0x32, Y=0x2F) as a fallback for
+            // remotes that map face keys to the standard Xbox layout rather than 8BitDo's range.
+            if (vk == 0x2F || vk == 0x30 || vk == 0x31 || vk == 0x32 || vk == 0x42)
+            {
+                switch (args.VirtualKey)
+                {
+                    case (VirtualKey)0x30: OnPadButton(PadButton.A); break;
+                    case (VirtualKey)0x31: OnPadButton(PadButton.X); break;
+                    case (VirtualKey)0x32: HandleBack(); break;
+                    case (VirtualKey)0x2F: OnPadButton(PadButton.Y); break;
+                    case (VirtualKey)0x42: HandleBack(); break;
+                    default: break;
+                }
+
+                args.Handled = true;
+                return;
+            }
+
             if (vk >= 0xC0 && vk <= 0xDF)
             {
                 switch (args.VirtualKey)
@@ -767,6 +971,14 @@ namespace StremioCommunity.Pages
                     case (VirtualKey)0xCE: OnPadButton(PadButton.Right); break;
                     case (VirtualKey)0xCF: OnPadButton(PadButton.Menu); break;
                     case (VirtualKey)0xD0: OnPadButton(PadButton.Share); break;
+                    case (VirtualKey)0xC7: CycleTab(-1); break;   // L stick → tab left
+                    case (VirtualKey)0xC8: ScrollGrid(1); break;  // R stick → scroll down
+                    case (VirtualKey)0xD5: CycleTab(-1); break;
+                    case (VirtualKey)0xD6: CycleTab(1); break;
+                    case (VirtualKey)0xD7: ScrollGrid(-1); break; // R stick → scroll up
+                    case (VirtualKey)0xD8: ScrollGrid(1); break;  // R stick → scroll down
+                    case (VirtualKey)0xD9: ScrollGrid(-1); break; // R stick (alt) → scroll up
+                    case (VirtualKey)0xDA: ScrollGrid(1); break;  // R stick (alt) → scroll down
                     default: break;
                 }
 

@@ -4,11 +4,13 @@ using System.Diagnostics;
 using System.Linq;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
+using System.Runtime.InteropServices.WindowsRuntime;
 using StremioCommunity.Core;
 using StremioCommunity.Models;
 using Windows.ApplicationModel;
 using Windows.Media.Core;
 using Windows.Storage;
+using Windows.Storage.Streams;
 using Windows.Media.Playback;
 using Windows.System;
 using Windows.System.Display;
@@ -17,6 +19,7 @@ using Windows.UI.Core;
 using Windows.UI.Text;
 using Windows.UI.Xaml;
 using Windows.UI.Xaml.Controls;
+using Windows.UI.Xaml.Input;
 using Windows.UI.Xaml.Media;
 using Windows.UI.Xaml.Navigation;
 
@@ -56,6 +59,9 @@ namespace StremioCommunity.Pages
 
         private MediaPlayer _mediaPlayer;
         private PlayRequest _current;
+        private bool _stopped; // true after StopPlayback; flips false at the start of a new playback
+        private Uri _resolvedCdnUrl; // final host after the probe's redirect chain (null = probe failed)
+        private bool _uriFallbackTried; // one-shot: 0x80700001 on CreateFromStream → retry with CreateFromUri
         private bool _displayRequestActive;
         private DispatcherTimer _diagnosticsTimer;
         private long _fileSize; // From the probe; 0 until known.
@@ -122,8 +128,11 @@ namespace StremioCommunity.Pages
         /// input event, causing duplicate/stale actions (e.g. pressing A on the player would
         /// also fire a stale Home page's "activate" handler).
         /// </summary>
+        private NavigationEventArgs _navEvent; // captured in OnNavigatedTo; Frame.Navigate passes args via e.ParameterValue
+
         protected override void OnNavigatedTo(NavigationEventArgs e)
         {
+            _navEvent = e;
             Window.Current.CoreWindow.Dispatcher.AcceleratorKeyActivated += OnAcceleratorKeyActivated;
             SystemNavigationManager.GetForCurrentView().BackRequested += OnBackRequested;
             _gamepad.Pressed += OnPadButton;
@@ -146,7 +155,14 @@ namespace StremioCommunity.Pages
             Log("info", DisplayModeManager.DescribeDisplay());
             UpdateDebugHeader();
 
+            // Frame.Navigate passes args via NavigationEventArgs.Parameter (not the
+            // constructor); fall back to _navArgs for direct instantiation.
             var args = _navArgs;
+            if (args?.Selection == null && _navEvent != null)
+            {
+                args = _navEvent.Parameter as Args ?? args;
+            }
+
             if (args?.Selection == null)
             {
                 Log("error", "PlayerPage: no navigation arguments — going back");
@@ -188,6 +204,9 @@ namespace StremioCommunity.Pages
         {
             StopPlayback(resetDisplay: false);
             _current = request;
+            _stopped = false;
+            _uriFallbackTried = false;
+            _resolvedCdnUrl = null;
             Log("info", "Native play: " + request);
             Log("info", "Stream URL: " + request.Url);
             _fileSize = 0;
@@ -197,73 +216,20 @@ namespace StremioCommunity.Pages
                 Log("warn", "This stream asks for custom request headers; the native player does not send them yet.");
             }
 
-            _mediaPlayer = new MediaPlayer
-            {
-                AutoPlay = false,
-                AudioCategory = MediaPlayerAudioCategory.Movie,
-            };
-
-            _mediaPlayer.MediaOpened += OnMediaOpened;
-            _mediaPlayer.MediaFailed += OnMediaFailed;
-            _mediaPlayer.MediaEnded += OnMediaEnded;
-            _mediaPlayer.PlaybackSession.BufferingStarted += OnBufferingStarted;
-            _mediaPlayer.PlaybackSession.BufferingEnded += OnBufferingEnded;
-            Player.SetMediaPlayer(_mediaPlayer);
-
-            // Initial volume (desktop [MPV] InitialVolume setting, default 50).
-            try
-            {
-                var vol = CommunitySettings.InitialVolume;
-                if (vol < 0)
-                {
-                    vol = 0;
-                }
-
-                if (vol > 100)
-                {
-                    vol = 100;
-                }
-
-                _mediaPlayer.Volume = vol;
-                Log("info", "Initial volume: " + vol + "%");
-            }
-            catch (Exception ex)
-            {
-                Log("warn", "Could not apply initial volume: " + ex.Message);
-            }
-
-            // MPV "speed" / "mute" set-props -> PlaybackRate / IsMuted.
-            try
-            {
-                var rate = CommunitySettings.PlaybackRate;
-                if (rate < 0.25)
-                {
-                    rate = 0.25;
-                }
-
-                if (rate > 4.0)
-                {
-                    rate = 4.0;
-                }
-
-                _mediaPlayer.PlaybackRate = rate;
-                _mediaPlayer.IsMuted = CommunitySettings.Muted;
-                Log("info", "Initial rate " + rate + "x, muted " + CommunitySettings.Muted);
-            }
-            catch (Exception ex)
-            {
-                Log("warn", "Could not apply initial rate/mute: " + ex.Message);
-            }
-
-            _ = OpenSourceAsync(request, _mediaPlayer);
+            // IMPORTANT: probe the stream URL FIRST and only then create the MediaPlayer.
+            // On Xbox a sourceless MediaPlayer fails on its own (MediaFailed 0x80700001)
+            // after ~500 ms — faster than the redirect chain (torrentio→torbox→CDN)
+            // resolves, so creating the player before the source is ready aborts playback
+            // before MediaOpened ever fires.
+            _ = OpenSourceAsync(request);
         }
 
-        private async Task OpenSourceAsync(PlayRequest request, MediaPlayer player)
+        private async Task OpenSourceAsync(PlayRequest request)
         {
             try
             {
                 var probe = await HttpChunkCache.ResolveAsync(request.Url, LogAsync);
-                if (player != _mediaPlayer)
+                if (_stopped)
                 {
                     return; // Stopped while resolving.
                 }
@@ -273,24 +239,99 @@ namespace StremioCommunity.Pages
                 _resumePosition = CommunitySettings.ResumePlayback ? LoadResumePosition(_resumeKey) : TimeSpan.Zero;
                 var contentType = GuessContentType(request, probe?.ContentType);
                 MediaSource source;
-                if (_connections > 0 && probe != null && probe.AcceptsRanges && probe.Size > 0 && contentType != null)
+                // The Xbox MediaPlayer does HEAD/OPTIONS to "open" a URI source, but the
+                // TorBox CDN ignores Range on HEAD (returns 200 with full length) and the
+                // player fails 0x80700001. We must use the HttpChunkCache which issues
+                // GET requests with Range (the CDN correctly returns 206 for those).
+                // Now that the probe has resolved the final CDN URL, we pass it directly
+                // as the source URL (no more proxy hops per request).
+                var sourceUrl = (probe != null && probe.FinalUrl != null)
+                    ? probe.FinalUrl.ToString()
+                    : request.Url;
+                _resolvedCdnUrl = probe?.FinalUrl;
+                if (probe != null && probe.Size > 0)
                 {
                     var ahead = PickReadAheadBytes();
-                    _cache = new HttpChunkCache(request.Url, probe.FinalUrl, probe.Size, _connections, ahead, LogAsync);
+                    _cache = new HttpChunkCache(sourceUrl, probe.FinalUrl, probe.Size, _connections, ahead, LogAsync);
                     _lastCacheBytes = 0;
-                    source = MediaSource.CreateFromStream(new BufferedHttpStream(_cache, 0), contentType);
-                    Log("info", string.Format("Buffered playback: {0} connections, {1} MB read-ahead, {2}", _connections, ahead >> 20, contentType));
+
+                    // Pre-fill the first chunk so the player's initial probe reads (16 bytes)
+                    // are served from RAM in ~0 ms. The Xbox MediaPlayer fails 0x80700001 if
+                    // its first reads wait on the network.
+                    var warm = await _cache.EnsureAvailableAsync(0, 15000);
+                    if (_stopped)
+                    {
+                        return; // Stopped while warming up.
+                    }
+                    Log("info", warm ? "First chunk ready (warmed)" : "Warm-up timed out — attempting playback anyway");
+
+                    // Sniff the container header for formats the Xbox cannot decode (Dolby
+                    // Vision Profile 8 dual-layer is common in WEB-DL releases and is NOT
+                    // supported by the Xbox Media Foundation — the player dies 0x80700001
+                    // on its first probe read).
+                    var header = warm ? _cache.PeekFirstBytes(64) : null;
+                    if (header != null && header.Length >= 8)
+                    {
+                        if (header[4] == 'f' && header[5] == 't' && header[6] == 'y' && header[7] == 'p')
+                        {
+                            var brand = new string(header.Skip(8).Take(32).Select(b => (char)(b == 0 ? 0x20 : (int)b)).ToArray()).Trim();
+                            Log("info", "Container: MP4 ftyp [" + brand + "]");
+                            LogDetectedCodecs(header);
+                            if (brand.Contains("dbv1") || brand.Contains("dby1"))
+                            {
+                                Log("warn", "ADVERTENCIA: esta pista es Dolby Vision (ftyp dbv1). Las Xbox Series X/S no decodifican Dolby Vision Profile 8 (dual layer); elige un stream sin 'DV' (HDR10/SDR) para reproducir.");
+                            }
+                        }
+                        else if (header[0] == 0x1A && header[1] == 0x45 && header[2] == 0xDF && header[3] == 0xA3)
+                        {
+                            Log("info", "Container: Matroska/WEBM (EBML)");
+                            LogDetectedCodecs(header);
+                            var tailOk = await _cache.EnsureTailAsync(15000);
+                            if (_stopped)
+                            {
+                                return;
+                            }
+                            Log("info", tailOk ? "Tail ready (warmed)" : "Tail warm-up timed out — attempting playback anyway");
+                        }
+                    }
+
+                    // Verificación del contrato del stream antes de entregarlo a MediaPlayer
+                    // (descarta un problema propio de BufferedHttpStream: size/seek/leer principio y cola).
+                    var verify = new BufferedHttpStream(_cache, 0);
+                    try
+                    {
+                        var tailPos = (ulong)_fileSize - 8;
+                        var head = new byte[65536];
+                        var n = await verify.GetInputStreamAt(0).ReadAsync(head.AsBuffer(), (uint)head.Length, InputStreamOptions.None);
+                        verify.Seek(0);
+                        verify.Seek(tailPos);
+                        var tail = new byte[8];
+                        var n2 = await verify.GetInputStreamAt(tailPos).ReadAsync(tail.AsBuffer(), (uint)tail.Length, InputStreamOptions.None);
+                        Log("info", "Verificación de stream: " + n + " B desde 0, seek a 0 y a cola OK, " + n2 + " B de cola leídos, Size=" + verify.Size + " (esperado " + _fileSize + ")");
+                    }
+                    catch (Exception vex)
+                    {
+                        Log("warn", "Verificación de stream falló: " + vex.GetType().Name + " " + vex.Message);
+                    }
+
+                    source = MediaSource.CreateFromStream(verify, contentType ?? "video/mp4");
+                    Log("info", string.Format("Buffered playback (CDN direct): {0} connections, {1} MB read-ahead, {2} — host: {3}",
+                        _connections, ahead >> 20, contentType ?? "video/mp4", new Uri(sourceUrl).Host));
                 }
                 else
                 {
-                    Log("info", "Direct URL playback (" + (_connections == 0 ? "selected in debug log" :
-                        probe == null ? "probe failed" : !probe.AcceptsRanges ? "no range support" : contentType == null ? "unknown container" : "size unknown") + ")");
-                    source = MediaSource.CreateFromUri(new Uri(request.Url));
+                    // Probe failed (no size known) — fall back to letting the player open the URI itself.
+                    Log("info", "Probe failed — direct URL playback fallback: " + new Uri(sourceUrl).Host);
+                    source = MediaSource.CreateFromUri(new Uri(sourceUrl));
                 }
 
                 if (_attachSubtitles)
                 {
                     await AddExternalSubtitlesAsync(source, request);
+                    if (_stopped)
+                    {
+                        return; // Stopped while attaching subtitles.
+                    }
                 }
                 else
                 {
@@ -309,7 +350,75 @@ namespace StremioCommunity.Pages
                 _prefItem = null;
                 _prefDone = false;
                 CancelPrefSettleTimer();
-                player.Source = item;
+
+                // NOW create the MediaPlayer, with the source already resolved — it is
+                // created with a real Source, never sourceless.
+                var player = new MediaPlayer
+                {
+                    AutoPlay = false,
+                    AudioCategory = MediaPlayerAudioCategory.Movie,
+                    Source = item,
+                };
+
+                player.MediaOpened += OnMediaOpened;
+                player.MediaFailed += OnMediaFailed;
+                player.MediaEnded += OnMediaEnded;
+                player.PlaybackSession.BufferingStarted += OnBufferingStarted;
+                player.PlaybackSession.BufferingEnded += OnBufferingEnded;
+
+                // Initial volume (desktop [MPV] InitialVolume setting, default 50).
+                try
+                {
+                    var vol = CommunitySettings.InitialVolume;
+                    if (vol < 0)
+                    {
+                        vol = 0;
+                    }
+
+                    if (vol > 100)
+                    {
+                        vol = 100;
+                    }
+
+                    player.Volume = vol;
+                    Log("info", "Initial volume: " + vol + "%");
+                }
+                catch (Exception ex)
+                {
+                    Log("warn", "Could not apply initial volume: " + ex.Message);
+                }
+
+                // MPV "speed" / "mute" set-props -> PlaybackRate / IsMuted.
+                try
+                {
+                    var rate = CommunitySettings.PlaybackRate;
+                    if (rate < 0.25)
+                    {
+                        rate = 0.25;
+                    }
+
+                    if (rate > 4.0)
+                    {
+                        rate = 4.0;
+                    }
+
+                    player.PlaybackRate = rate;
+                    player.IsMuted = CommunitySettings.Muted;
+                    Log("info", "Initial rate " + rate + "x, muted " + CommunitySettings.Muted);
+                }
+                catch (Exception ex)
+                {
+                    Log("warn", "Could not apply initial rate/mute: " + ex.Message);
+                }
+
+                _mediaPlayer = player;
+                try
+                {
+                    Player.SetMediaPlayer(_mediaPlayer);
+                }
+                catch (Exception)
+                {
+                }
             }
             catch (Exception ex)
             {
@@ -725,6 +834,49 @@ namespace StremioCommunity.Pages
             }
         }
 
+        /// <summary>Escanea el primer kilobyte del archivo en busca de tags de códec (HEVC, EAC3, TrueHD, DTS, AV1, VP9) y los escribe en el log.</summary>
+        private void LogDetectedCodecs(byte[] header)
+        {
+            try
+            {
+                var head = _cache.PeekFirstBytes(1024);
+                if (head == null)
+                {
+                    return;
+                }
+                var found = new System.Collections.Generic.List<string>();
+                string[] tags = { "hev1", "hvc1", "avc1", "av01", "vp09", "EAC3", "EAC", "ac-3", "ac3", "TrueHD", "AC-4", "AC-3", "A_AAC", "A_EAC", "V_MPEGH", "V_VP9", "V_AV1", "AVC1", "HEVC", "HVC1", "AV01", "MP4A" };
+                for (int i = 0; i + 4 <= head.Length; i++)
+                {
+                    var tag = new string(head.Skip(i).Take(4).Select(b => (char)(b == 0 ? 0x20 : (int)b)).ToArray());
+                    foreach (var t in tags)
+                    {
+                        if (tag.StartsWith(t.Trim()) && !found.Contains(t))
+                        {
+                            found.Add(t);
+                            break;
+                        }
+                    }
+                }
+                if (found.Count > 0)
+                {
+                    Log("info", "Códices detectados en el archivo: " + string.Join(", ", found));
+                    if (found.Any(f => f.StartsWith("EAC") || f.StartsWith("AC-") || f.StartsWith("TrueHD")))
+                    {
+                        Log("warn", "El audio parece E-AC3/Dolby Digital Plus o TrueHD: MediaFoundation de Xbox suele rechazarlos en estos contenedores (falla 0x80700001 conocida). Prueba una pista que solo tenga audio AAC o AC3.");
+                    }
+                }
+                else
+                {
+                    Log("info", "Códices: no detectado en el primer KB (no concluyente)");
+                }
+            }
+            catch (Exception cex)
+            {
+                Log("warn", "Detección de códecs falló: " + cex.Message);
+            }
+        }
+
         private static string GuessContentType(PlayRequest request, string probedType)
         {
             var text = string.Join(" ", request.FileName, request.Description, request.Name, request.Url);
@@ -940,7 +1092,7 @@ namespace StremioCommunity.Pages
 
         private void OnMediaFailed(MediaPlayer sender, MediaPlayerFailedEventArgs args)
         {
-            _ = Dispatcher.RunAsync(CoreDispatcherPriority.Normal, () =>
+            _ = Dispatcher.RunAsync(CoreDispatcherPriority.Normal, async () =>
             {
                 if (sender != _mediaPlayer)
                 {
@@ -950,6 +1102,63 @@ namespace StremioCommunity.Pages
                 var code = args.ExtendedErrorCode == null ? string.Empty : string.Format(" (0x{0:X8})", args.ExtendedErrorCode.HResult);
                 LogPlaybackStatus("at failure");
                 Log("error", "Native player failed: " + args.Error + code + " " + args.ErrorMessage);
+
+                // Diagnostic retry: the app's read-ahead stream (CreateFromStream) has failed
+                // 0x80700001 in `state Opening` on every stream (MP4 and MKV). Before giving
+                // up, hand the already-resolved CDN URL (the host that returns 206 to Range)
+                // to the player DIRECTLY. If this also fails, Xbox MediaPlayer itself is the
+                // blocker; if it plays, our stream is the blocker and we switch the default.
+                if (args.ExtendedErrorCode != null && (int)args.ExtendedErrorCode.HResult == unchecked((int)0x80700001)
+                    && !_uriFallbackTried && _resolvedCdnUrl != null && _current != null)
+                {
+                    _uriFallbackTried = true;
+                    Log("info", "Reintentando con la URL CDN directa (CreateFromUri) — diagnóstico de 0x80700001");
+                    StopPlayback(resetDisplay: false);
+                    try
+                    {
+                        _stopped = false; // re-arm the guards for the fallback player
+                        var request = _current;
+                        var source = MediaSource.CreateFromUri(_resolvedCdnUrl);
+                        if (_attachSubtitles)
+                        {
+                            try
+                            {
+                                await AddExternalSubtitlesAsync(source, request);
+                            }
+                            catch (Exception subEx)
+                            {
+                                Log("warn", "Subtitles skipped in URL fallback: " + subEx.Message);
+                            }
+                        }
+
+                        var item = new MediaPlaybackItem(source);
+                        var player = new MediaPlayer
+                        {
+                            AutoPlay = false,
+                            AudioCategory = MediaPlayerAudioCategory.Movie,
+                            Source = item,
+                        };
+
+                        player.MediaOpened += OnMediaOpened;
+                        player.MediaFailed += OnMediaFailed;
+                        player.MediaEnded += OnMediaEnded;
+                        player.PlaybackSession.BufferingStarted += OnBufferingStarted;
+                        player.PlaybackSession.BufferingEnded += OnBufferingEnded;
+                        player.Volume = Math.Max(0, Math.Min(100, CommunitySettings.InitialVolume));
+                        player.PlaybackRate = Math.Max(0.25, Math.Min(4.0, CommunitySettings.PlaybackRate));
+                        player.IsMuted = CommunitySettings.Muted;
+
+                        _mediaPlayer = player;
+                        Player.SetMediaPlayer(player);
+                        Log("info", "Fallback directo (CreateFromUri) creado — host: " + _resolvedCdnUrl.Host);
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        Log("error", "Fallback directo falló al crearse: " + ex.Message);
+                    }
+                }
+
                 StopPlayback(resetDisplay: true);
                 SetDebugVisible(true);
                 GoBackOrHome();
@@ -998,6 +1207,7 @@ namespace StremioCommunity.Pages
 
         private void StopPlayback(bool resetDisplay)
         {
+            _stopped = true;
             if (_mediaPlayer != null)
             {
                 _mediaPlayer.MediaOpened -= OnMediaOpened;
@@ -2628,6 +2838,15 @@ namespace StremioCommunity.Pages
             }
 
             var vk = (int)args.VirtualKey;
+
+            // While a text field has focus, only pad A (0xC3) and B (0xC4) are intercepted.
+            if (FocusManager.GetFocusedElement() is TextBox)
+            {
+                if (vk == 0xC3) { HandlePadButton(PadButton.A); args.Handled = true; return; }
+                if (vk == 0xC4) { HandleBack(); args.Handled = true; return; }
+                return;
+            }
+
             if (vk >= 0xC0 && vk <= 0xDF)
             {
                 switch (args.VirtualKey)

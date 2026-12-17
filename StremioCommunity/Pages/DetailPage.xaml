@@ -35,16 +35,19 @@
         <StackPanel Grid.Column="1">
             <TextBlock x:Name="ListHeader" FontSize="22" Foreground="#FFD54F" Margin="0,0,0,14" />
             <ScrollViewer x:Name="ListScroll" VerticalScrollBarVisibility="Auto"
-                          HorizontalScrollBarVisibility="Disabled" MaxHeight="900">
+                          HorizontalScrollBarVisibility="Disabled"
+                          VerticalSnapPointsType="None">
                 <StackPanel x:Name="ListItems" />
             </ScrollViewer>
             <TextBlock FontSize="15" Foreground="#88FFFFFF" Margin="0,14,0,0"
                        Text="D-pad: move   A: open / play   B: back" />
         </StackPanel>
 
-        <!-- Settings panel (Y): same rows as the Home page. -->
+        <!-- Settings panel (Y): same rows as the Home page.
+             ColumnSpan so it centers over the WHOLE page, not just column 0 (the poster). -->
         <Border
             x:Name="SettingsPanelGrid"
+            Grid.ColumnSpan="2"
             Visibility="Collapsed"
             Background="#E6000000"
             BorderBrush="#7B5BF5"

@@ -12,7 +12,9 @@
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
-        <!-- Search: A focuses the box (Xbox on-screen keyboard), B searches / closes it. -->
+        <!-- Search: A focuses the box (Xbox on-screen keyboard), B searches / closes it.
+             Arrow keys are intercepted by OnCoreKeyPressed (before the TextBox's caret can
+             consume them), so the box can safely hold focus without breaking navigation. -->
         <TextBox
             x:Name="SearchBox"
             Grid.Row="0"
@@ -23,6 +25,7 @@
             Background="#1AFFFFFF"
             BorderBrush="#33FFFFFF"
             BorderThickness="1"
+            IsTabStop="False"
             Text="Search movies and series (A to type, B to search)"/>
 
         <!-- Category tabs: loaded from /v1/catalog/{type}.json at startup. -->
@@ -44,6 +47,49 @@
             <!-- UWP has no WrapPanel/UniformGrid; this custom Panel lays children out 4-per-row. -->
             <local:TileFlowPanel x:Name="TileWrap" />
         </ScrollViewer>
+
+        <!-- Network error banner: shown when profile + catalogs could not be fetched. -->
+        <Border
+            x:Name="ErrorPanel"
+            Grid.Row="2"
+            Visibility="Collapsed"
+            Background="#E6000000"
+            BorderBrush="#F55B5B"
+            BorderThickness="2"
+            CornerRadius="8"
+            HorizontalAlignment="Center"
+            VerticalAlignment="Center"
+            MaxWidth="900"
+            Padding="32,26">
+            <StackPanel>
+                <TextBlock FontSize="28" Foreground="#F55B5B" Margin="0,0,0,12" Text="No se pudo conectar con Stremio" />
+                <TextBlock x:Name="ErrorDetail" FontSize="18" Foreground="#DDFFFFFF" TextWrapping="Wrap" />
+                <TextBlock FontSize="16" Foreground="#99FFFFFF" Margin="0,18,0,0" Text="A: reintentar" />
+            </StackPanel>
+        </Border>
+
+        <!-- Input diagnostics: shows every accelerator key + XInput state, so we can see
+             exactly what the Xbox delivers before mapping it. Toggle with F1. -->
+        <Border
+            x:Name="InputDiagPanel"
+            Grid.Row="2"
+            Visibility="Collapsed"
+            Background="#E6000000"
+            BorderBrush="#00C853"
+            BorderThickness="2"
+            CornerRadius="8"
+            HorizontalAlignment="Left"
+            VerticalAlignment="Top"
+            Margin="48,48,48,48"
+            MaxWidth="700"
+            Padding="16">
+            <StackPanel>
+                <TextBlock FontSize="16" Foreground="#00C853" TextWrapping="Wrap" Margin="0,0,0,8"
+                    Text="INPUT DIAGNOSTICS  |  F1: toggle  |  B: close  |  press any button to see what it sends" />
+                <TextBlock x:Name="InputDiagText" Foreground="White" FontFamily="Consolas" FontSize="14" TextWrapping="Wrap"
+                    Text="waiting for input…" />
+            </StackPanel>
+        </Border>
 
         <!-- Debug log (View button), kept from the original shell. -->
         <Border

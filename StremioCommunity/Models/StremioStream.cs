@@ -14,8 +14,14 @@ namespace StremioCommunity.Models
         /// <summary>Stream description (often holds the file name).</summary>
         public string Description { get; set; }
 
-        /// <summary>Direct HTTP(S) file URL, when the stream provides one.</summary>
+        /// <summary>Direct HTTP(S) file URL, when the stream provides one (playable by the native player).</summary>
         public string Url { get; set; }
+
+        /// <summary>
+        /// External service URL (e.g. a Netflix/HBO link from WatchHub). Not playable in the
+        /// native player; the app opens it in the browser.
+        /// </summary>
+        public string ExternalUrl { get; set; }
 
         /// <summary>File name from behaviorHints, when the addon set one.</summary>
         public string FileName { get; set; }
@@ -38,6 +44,11 @@ namespace StremioCommunity.Models
             if (json.TryGetValue("url", out var url) && url.ValueType == JsonValueType.String)
             {
                 stream.Url = url.GetString();
+            }
+
+            if (json.TryGetValue("externalUrl", out var external) && external.ValueType == JsonValueType.String)
+            {
+                stream.ExternalUrl = external.GetString();
             }
 
             if (json.TryGetValue("behaviorHints", out var hints) && hints.ValueType == JsonValueType.Object)

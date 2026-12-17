@@ -1,3 +1,5 @@
+using System;
+using System.Collections.Generic;
 using Windows.Foundation;
 using Windows.UI.Xaml;
 using Windows.UI.Xaml.Controls;
@@ -39,20 +41,46 @@ namespace StremioCommunity.Pages
         }
 
         private int _columns = 4;
+        private double _measuredHeight;
 
         protected override Size MeasureOverride(Size availableSize)
         {
             var width = double.IsPositiveInfinity(availableSize.Width) ? 2000 : availableSize.Width;
             _columnWidth = width / Columns;
             var available = new Size(_columnWidth, double.PositiveInfinity);
+            var rowHeights = new Dictionary<int, double>();
 
+            var index = 0;
             foreach (UIElement child in Children)
             {
+                if (child == null || child.Visibility != Visibility.Visible)
+                {
+                    continue;
+                }
                 child.Measure(available);
+                var row = index / Columns;
+                index++;
+                rowHeights[row] = Math.Max(rowHeights.TryGetValue(row, out var h) ? h : 0, child.DesiredSize.Height);
             }
 
-            return new Size(width, 0);
+            _measuredHeight = 0;
+            _maxRowHeight = 0;
+            foreach (var h in rowHeights.Values)
+            {
+                _measuredHeight += h;
+                if (h > _maxRowHeight)
+                {
+                    _maxRowHeight = h;
+                }
+            }
+
+            return new Size(width, _measuredHeight);
         }
+
+        /// <summary>Gets the tallest row's height (used by the home page for scroll offset math).</summary>
+        public double MaxRowHeight => _maxRowHeight;
+
+        private double _maxRowHeight;
 
         protected override Size ArrangeOverride(Size finalSize)
         {
@@ -71,7 +99,7 @@ namespace StremioCommunity.Pages
                 index++;
 
                 var desired = child.DesiredSize;
-                var top = row * desired.Height;
+                var top = row * Math.Max(_maxRowHeight, desired.Height);
                 var left = col * _columnWidth + (_columnWidth - desired.Width) / 2.0;
                 if (left < 0)
                 {

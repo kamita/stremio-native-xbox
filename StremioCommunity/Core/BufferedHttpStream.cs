@@ -563,6 +563,141 @@ namespace StremioCommunity.Core
             }
         }
 
+        /// <summary>
+        /// Waits (up to <paramref name="timeoutMs"/> ms) until the chunk containing
+        /// <paramref name="position"/> has its data in memory, so the player's initial
+        /// probe reads are served from RAM instantly. The Xbox MediaPlayer fails with
+        /// 0x80700001 if its first reads wait on the network at all.
+        /// </summary>
+        public async Task<bool> EnsureAvailableAsync(long position, int timeoutMs)
+        {
+            var done = await EnsureChunksAsync(new long[] { position / ChunkSize }, timeoutMs);
+            lock (_lock)
+            {
+                return _chunks.TryGetValue(position / ChunkSize, out var c) && c.Data != null;
+            }
+        }
+
+        /// <summary>
+        /// Forces the download of the tail chunks (the MKV/WEBM cues index lives near the
+        /// end of the file). The player seeks there to read the cues right after reading
+        /// the head; if the tail is still queued it fails 0x80700001. Returns true when
+        /// all requested chunks are in memory within the timeout.
+        /// </summary>
+        public Task<bool> EnsureTailAsync(int timeoutMs)
+        {
+            if (Size <= 0)
+            {
+                return Task.FromResult(false);
+            }
+
+            var tailCount = Math.Min(PinnedTailChunks, (int)_chunkCount);
+            var indices = new long[tailCount];
+            for (var i = 0; i < tailCount; i++)
+            {
+                indices[i] = _chunkCount - 1 - i;
+            }
+
+            return EnsureChunksAsync(indices, timeoutMs);
+        }
+
+        private async Task<bool> EnsureChunksAsync(long[] indices, int timeoutMs)
+        {
+            var tasks = new Task[indices.Length];
+            for (var i = 0; i < indices.Length; i++)
+            {
+                long index;
+                Task ready;
+                lock (_lock)
+                {
+                    index = indices[i];
+                    if (index < 0 || index >= _chunkCount)
+                    {
+                        tasks[i] = Task.CompletedTask;
+                        continue;
+                    }
+
+                    if (!_chunks.TryGetValue(index, out var chunk))
+                    {
+                        chunk = new Chunk(index);
+                        _chunks[index] = chunk;
+                    }
+
+                    chunk.Waiters++; // prioritized: workers fetch waiter chunks first
+                    ready = chunk.Ready.Task;
+                }
+
+                Wake();
+                if (ready.IsCompleted)
+                {
+                    lock (_lock)
+                    {
+                        _chunks[index].Waiters--;
+                    }
+                    tasks[i] = ready;
+                    continue;
+                }
+
+                // Race the ready task against the timeout; if the timeout wins we still
+                // release the waiter so the download can keep running in the background.
+                var finished = await Task.WhenAny(ready, Task.Delay(timeoutMs));
+                lock (_lock)
+                {
+                    _chunks[index].Waiters--;
+                }
+                if (finished == ready)
+                {
+                    tasks[i] = ready;
+                }
+                else
+                {
+                    tasks[i] = Task.CompletedTask;
+                }
+            }
+
+            try
+            {
+                await Task.WhenAll(tasks); // rethrow a hard download failure
+            }
+            catch (Exception)
+            {
+            }
+
+            lock (_lock)
+            {
+                foreach (var index in indices)
+                {
+                    if (!_chunks.TryGetValue(index, out var chunk) || chunk.Data == null)
+                    {
+                        return false;
+                    }
+                }
+
+                return true;
+            }
+        }
+
+        /// <summary>
+        /// Returns the first <paramref name="count"/> bytes of the file (from the first
+        /// chunk, if already in memory). Used to sniff the container header (e.g. the
+        /// MP4 ftyp box) to detect formats the Xbox cannot decode.
+        /// </summary>
+        public byte[] PeekFirstBytes(int count)
+        {
+            lock (_lock)
+            {
+                if (Size <= 0 || !_chunks.TryGetValue(0, out var chunk) || chunk.Data == null)
+                {
+                    return null;
+                }
+
+                var n = Math.Min(count, chunk.Data.Length);
+                var result = new byte[n];
+                System.Buffer.BlockCopy(chunk.Data, 0, result, 0, n);
+                return result;
+            }
+        }
+
         // First: chunks a reader is waiting for (a seek target, the MKV cues). Then: read-ahead from the playhead.
         private Chunk PickNextLocked(bool urgentOnly)
         {

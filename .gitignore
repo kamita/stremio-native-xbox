@@ -12,3 +12,6 @@ AppPackages/
 # Build tooling temp
 _*.log
 _*.txt
+
+# Scratch test harness
+.qrtest/
